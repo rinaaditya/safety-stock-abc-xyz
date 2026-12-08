@@ -121,3 +121,82 @@ SELECT scope,
 FROM sku_scope
 GROUP BY scope
 ORDER BY skus DESC;
+
+-- Step 2: ABC, which SKUs bring in most of the revenue?
+
+-- Query I: Revenue per in-scope SKU, last 52 weeks (both channels)
+SELECT s.parent_sku,
+       sc.scope,
+       ROUND(SUM(s.net_sales_eur), 0) AS revenue_eur
+FROM sales_clean s
+JOIN sku_scope sc ON s.parent_sku = sc.parent_sku
+WHERE s.week_start > date((SELECT MAX(week_start) FROM sales_clean), '-364 days')
+  AND sc.scope NOT LIKE 'Exclude%'
+GROUP BY s.parent_sku, sc.scope
+ORDER BY revenue_eur DESC;
+
+-- Query J: Each SKU's share of revenue, and the running total from biggest to smallest
+WITH revenue AS (
+    SELECT s.parent_sku,
+           SUM(s.net_sales_eur) AS revenue_eur
+    FROM sales_clean s
+    JOIN sku_scope sc ON s.parent_sku = sc.parent_sku
+    WHERE s.week_start > date((SELECT MAX(week_start) FROM sales_clean), '-364 days')
+      AND sc.scope NOT LIKE 'Exclude%'
+    GROUP BY s.parent_sku
+)
+SELECT parent_sku,
+       ROUND(revenue_eur, 0) AS revenue_eur,
+       ROUND(100.0 * revenue_eur / SUM(revenue_eur) OVER (), 2) AS pct_of_revenue,
+       ROUND(100.0 * SUM(revenue_eur) OVER (ORDER BY revenue_eur DESC)
+                   / SUM(revenue_eur) OVER (), 1) AS cumulative_pct
+FROM revenue
+ORDER BY revenue_eur DESC;
+
+-- Query K: Save the ABC class of each SKU as a view
+CREATE VIEW sku_abc AS
+WITH revenue AS (
+    SELECT s.parent_sku,
+           SUM(s.net_sales_eur) AS revenue_eur
+    FROM sales_clean s
+    JOIN sku_scope sc ON s.parent_sku = sc.parent_sku
+    WHERE s.week_start > date((SELECT MAX(week_start) FROM sales_clean), '-364 days')
+      AND sc.scope NOT LIKE 'Exclude%'
+    GROUP BY s.parent_sku
+),
+running AS (
+    SELECT parent_sku,
+           revenue_eur,
+           100.0 * SUM(revenue_eur) OVER (ORDER BY revenue_eur DESC)
+                 / SUM(revenue_eur) OVER () AS cumulative_pct
+    FROM revenue
+)
+SELECT parent_sku,
+       revenue_eur,
+       cumulative_pct,
+       CASE WHEN cumulative_pct <= 80 THEN 'A'
+            WHEN cumulative_pct <= 95 THEN 'B'
+            ELSE 'C'
+       END AS abc_class
+FROM running;
+
+-- Query L: How many SKUs and how much revenue in each ABC class?
+SELECT abc_class,
+       COUNT(*) AS skus,
+       ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 1) AS pct_of_skus,
+       ROUND(SUM(revenue_eur), 0) AS revenue_eur,
+       ROUND(100.0 * SUM(revenue_eur) / SUM(SUM(revenue_eur)) OVER (), 1) AS pct_of_revenue
+FROM sku_abc
+GROUP BY abc_class
+ORDER BY abc_class;
+
+-- Query M: How does ABC (revenue) compare with the existing sales class (margin)?
+SELECT p.sales_class,
+       COUNT(*) AS skus,
+       SUM(CASE WHEN a.abc_class = 'A' THEN 1 ELSE 0 END) AS a_skus,
+       SUM(CASE WHEN a.abc_class = 'B' THEN 1 ELSE 0 END) AS b_skus,
+       SUM(CASE WHEN a.abc_class = 'C' THEN 1 ELSE 0 END) AS c_skus
+FROM sku_abc a
+JOIN products p ON a.parent_sku = p.parent_sku
+GROUP BY p.sales_class
+ORDER BY p.sales_class;
